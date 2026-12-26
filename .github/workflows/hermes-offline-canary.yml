@@ -7,13 +7,13 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
-      - name: Verify pinned runtime and run one loopback-only fixture
+      - name: Verify Docker confinement, pinned runtime and one fixture
         shell: bash
         run: |
           set -euo pipefail
           umask 077
           LAB="$(mktemp -d "$RUNNER_TEMP/hermes-synthetic.XXXXXXXX")"
-          cat > "$LAB/bootstrap.sh" <<'HERMES_BOOTSTRAP_4F198968_V2'
+          cat > "$LAB/bootstrap.sh" <<'HERMES_BOOTSTRAP_4F198968_V3'
           #!/usr/bin/env bash
           set -euo pipefail
           umask 077
@@ -24,8 +24,43 @@ jobs:
           export UV_PYTHON_DOWNLOADS=never
           export HOME="$LAB/build-home" HERMES_HOME="$LAB/build-home/hermes" UV_NO_CONFIG=1 UV_CACHE_DIR="$LAB/uv-cache" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
           export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-          # Preflight the same kernel namespace and loopback setup before any downloads.
-          timeout 15s unshare --user --map-root-user --net --pid --fork --mount-proc bash -c 'set -e; ip link set lo up; python3 -I -c "import socket; assert {n for _,n in socket.if_nameindex()}=={\"lo\"}; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.close(); print(\"Loopback-only preflight PASS\")"'
+          # Ordinary documented Docker containment; no privilege changes or fallback.
+          [[ "$LAB" =~ ^/home/runner/work/_temp/hermes-synthetic\.[A-Za-z0-9]+$ ]]
+          BASE=docker.io/library/ubuntu@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a
+          export DOCKER_CONFIG="$LAB/docker-config"
+          mkdir -m 700 "$DOCKER_CONFIG"
+          command -v docker >/dev/null
+          timeout 15s docker info --format '{{.ServerVersion}}' | grep -E '^[0-9]+\.'
+          timeout 75s docker pull --platform linux/amd64 "$BASE"
+          [ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$BASE")" = linux/amd64 ]
+          docker image inspect --format '{{json .RepoDigests}}' "$BASE" | python3 -I -c 'import json,sys; d=json.load(sys.stdin); assert any(x in ("ubuntu@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a","docker.io/library/ubuntu@sha256:2cdbdced2e493da98397988c0b9d4da21e8d4e4294a9bda51ee17d2df95e246a") for x in d)'
+          CID=""
+          cleanup() { if [ -n "$CID" ]; then timeout 10s docker rm -f "$CID" >/dev/null || true; fi; }
+          trap cleanup EXIT
+          trap 'exit 130' INT TERM
+          run_isolated() {
+            local duration="$1" image="$2"; shift 2
+            CID=$(timeout 15s docker create --pull=never --platform linux/amd64 --network none --user 65534:65534 --cap-drop ALL --security-opt no-new-privileges --read-only --tmpfs /tmp:rw,nosuid,nodev,noexec,size=268435456,mode=1777 --pids-limit 128 --memory 2g --cpus 2 --ipc private --cgroupns private --entrypoint /usr/bin/env "$image" -i PATH=/usr/bin:/bin LANG=C.UTF-8 "$@")
+            [[ "$CID" =~ ^[0-9a-f]{64}$ ]]
+            docker inspect "$CID" | python3 -I -B "$LAB/verify_container.py"
+            timeout -k 5s "$duration" docker start --attach "$CID"
+            [ "$(docker inspect --format '{{.State.ExitCode}}' "$CID")" = 0 ]
+            timeout 10s docker rm "$CID" >/dev/null
+            CID=""
+          }
+          # Cheap preflight before Hermes downloads. No network call inside.
+          run_isolated 20s "$BASE" /bin/sh -ec '
+            test "$(id -u)" = 65534
+            test "$(ls -1 /sys/class/net)" = lo
+            test "$(tail -n +2 /proc/net/route | wc -l)" = 0
+            test "$(grep -Ec "^Cap(Inh|Prm|Eff|Bnd|Amb):[[:space:]]*0+$" /proc/self/status)" = 5
+            grep -Eq "^NoNewPrivs:[[:space:]]*1$" /proc/self/status
+            test ! -e /var/run/docker.sock
+            test ! -e /run/docker.sock
+            test ! -w /
+            touch /tmp/preflight-ok
+            echo "Docker low-privilege loopback-only preflight PASS"
+          '
           PIN=4f19896848cf7d09d934ec99c12f1c2e6c7de6ec
           [ "$(uname -m)" = x86_64 ]
           git -c credential.helper= init -q "$LAB/source"
@@ -56,15 +91,54 @@ jobs:
           # Wheel-only, hash-required, no resolver additions or build scripts, no extras.
           timeout 240s "$UV" pip install --python "$LAB/venv/bin/python" --require-hashes --no-deps --only-binary :all: --index-url https://pypi.org/simple -r "$LAB/core-active-linux314.txt"
           "$UV" pip check --python "$LAB/venv/bin/python"
-          # No runtime external network even if config is wrong. Fail closed if isolation unavailable.
-          # This uses the real installed Python dependencies and the actual official Hermes CLI module.
-          cd "$LAB"
-          timeout -k 5s 120s unshare --user --map-root-user --net --pid --fork --mount-proc bash -c '
-            set -euo pipefail
-            ip link set lo up
-            exec "$1" "$2/mock_smoke.py" --venv-python "$1" --source "$2/source" --lab "$2" --scenario smoke
-          ' bash "$LAB/venv/bin/python" "$LAB"
-          HERMES_BOOTSTRAP_4F198968_V2
+          # Copy exclusively verified PUBLIC source and installed dependencies into
+          # new build context. Preserve absolute Python and venv prefix for symlinks.
+          CTX="$LAB/image-context"
+          mkdir -p "$CTX/payload/source" "$CTX/payload/runtime"
+          git -C "$LAB/source" archive "$PIN" | tar -x -C "$CTX/payload/source"
+          cp -a "$LAB/runtime/python" "$CTX/payload/runtime/python"
+          cp -a "$LAB/venv" "$CTX/payload/venv"
+          cp "$LAB/mock_smoke.py" "$CTX/payload/mock_smoke.py"
+          [ "$(sha256sum "$CTX/payload/mock_smoke.py" | cut -d' ' -f1)" = fb975a79aaac6c4eb620241c5d0b6aa230c8e25714e042dc0b7ea6fde9736d13 ]
+          [ "$(sha256sum "$CTX/payload/source/uv.lock" | cut -d' ' -f1)" = 82157d14896c0cbef8887584ad78fc2972513415ea4abfb7d3c5778e9714e695 ]
+          chmod -R a+rX "$CTX/payload"
+          cat > "$CTX/Dockerfile" <<EOF
+          FROM $BASE
+          COPY payload/ $LAB/
+          USER 65534:65534
+          WORKDIR /tmp
+          EOF
+          # No RUN, ADD URL, cache export, registry push, secrets or host mounts.
+          IMAGE=hermes-offline-local:synthetic-v3
+          timeout -k 5s 75s docker build --platform linux/amd64 --network none --pull=false --no-cache -t "$IMAGE" "$CTX"
+          [ "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$IMAGE")" = linux/amd64 ]
+          run_isolated 120s "$IMAGE" "$LAB/venv/bin/python" -I -B "$LAB/mock_smoke.py" --venv-python "$LAB/venv/bin/python" --source "$LAB/source" --lab /tmp --scenario smoke
+          HERMES_BOOTSTRAP_4F198968_V3
+          cat > "$LAB/verify_container.py" <<'HERMES_VERIFY_CONTAINER_V3'
+          #!/usr/bin/env python3
+          """Check exact Docker containment before start; do not print configuration."""
+          import json,sys
+          def verify(obj):
+              assert isinstance(obj,list) and len(obj)==1
+              c=obj[0];h=c['HostConfig'];cfg=c['Config']
+              assert cfg['User']=='65534:65534' and cfg['Entrypoint']==['/usr/bin/env']
+              assert not cfg.get('ExposedPorts') and not cfg.get('Volumes')
+              assert h['NetworkMode']=='none' and h['ReadonlyRootfs'] is True
+              assert sorted(h['CapDrop'])==['ALL'] and not h.get('CapAdd')
+              assert h['SecurityOpt'] in (['no-new-privileges'],['no-new-privileges:true'])
+              assert h['Privileged'] is False and not h.get('Binds') and not h.get('PortBindings') and h.get('PublishAllPorts') is False
+              assert not h.get('Devices') and not h.get('DeviceRequests') and not h.get('VolumesFrom') and not h.get('Mounts')
+              assert not h.get('Links') and not h.get('ExtraHosts') and not h.get('Dns')
+              assert h.get('PidMode','') in ('','private') and h['IpcMode']=='private' and h['CgroupnsMode']=='private'
+              assert h['PidsLimit']==128 and h['Memory']==2147483648 and h['NanoCpus']==2000000000
+              t=h['Tmpfs'];assert set(t)=={'/tmp'}
+              assert set(t['/tmp'].split(','))=={'rw','nosuid','nodev','noexec','size=268435456','mode=1777'}
+              for m in c.get('Mounts',[]):
+                  assert m.get('Type')=='tmpfs' and m.get('Destination')=='/tmp'
+              assert not c.get('NetworkSettings',{}).get('Ports')
+          if __name__=='__main__':
+              verify(json.load(sys.stdin));print('Docker create confinement settings verified')
+          HERMES_VERIFY_CONTAINER_V3
           cat > "$LAB/download_locked.py" <<'HERMES_DOWNLOAD_4F198968_V2'
           #!/usr/bin/env python3
           import hashlib,json,pathlib,tarfile,urllib.request,urllib.parse,sys,tomllib
