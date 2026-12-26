@@ -13,7 +13,7 @@ jobs:
           set -euo pipefail
           umask 077
           LAB="$(mktemp -d "$RUNNER_TEMP/hermes-synthetic.XXXXXXXX")"
-          cat > "$LAB/bootstrap.sh" <<'HERMES_BOOTSTRAP_4F198968'
+          cat > "$LAB/bootstrap.sh" <<'HERMES_BOOTSTRAP_4F198968_V2'
           #!/usr/bin/env bash
           set -euo pipefail
           umask 077
@@ -24,6 +24,8 @@ jobs:
           export UV_PYTHON_DOWNLOADS=never
           export HOME="$LAB/build-home" HERMES_HOME="$LAB/build-home/hermes" UV_NO_CONFIG=1 UV_CACHE_DIR="$LAB/uv-cache" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
           export PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+          # Preflight the same kernel namespace and loopback setup before any downloads.
+          timeout 15s unshare --user --map-root-user --net --pid --fork --mount-proc bash -c 'set -e; ip link set lo up; python3 -I -c "import socket; assert {n for _,n in socket.if_nameindex()}=={\"lo\"}; s=socket.socket(); s.bind((\"127.0.0.1\",0)); s.close(); print(\"Loopback-only preflight PASS\")"'
           PIN=4f19896848cf7d09d934ec99c12f1c2e6c7de6ec
           [ "$(uname -m)" = x86_64 ]
           git -c credential.helper= init -q "$LAB/source"
@@ -41,26 +43,19 @@ jobs:
           [ -x "$PY" ] && [ -x "$UV" ]
           "$PY" -I -c 'import sys; assert sys.version_info[:3]==(3,14,9); print("Python",sys.version.split()[0])'
           "$UV" --version | grep -E '^uv 0\.13\.5( |$)'
-          # Project lock export: no extras, no development groups, no project build, no relock.
-          # --offline prevents a hidden update or external Git query during export.
-          timeout 35s "$UV" export --offline --locked --no-default-groups --no-dev --no-emit-project --format requirements-txt --output-file "$LAB/core-requirements.txt"
-          # Only pinned PyPI requirements with verified hashes (no VCS/local/index directives).
-          "$PY" -I - "$LAB/core-requirements.txt" <<'LOCKCHECK'
-          import pathlib,re,sys
-          s=pathlib.Path(sys.argv[1]).read_text()
-          logical=s.replace('\\\n',' ').splitlines();count=0
-          for line in logical:
-           line=line.strip()
-           if not line or line.startswith('#'):continue
-           assert re.match(r'^[A-Za-z0-9_.-]+(?:\[[A-Za-z0-9_.,-]+\])?==[^ ;\\]+',line),line[:120]
-           assert '--hash=sha256:' in line and not any(bad in line for bad in (' @ ','://','--extra-index-url','--index-url','--find-links'))
-           assert all(re.fullmatch(r'[a-f0-9]{64}',h) for h in re.findall(r'--hash=sha256:([^\s]+)',line))
-           count+=1
-          assert count>0;print('Locked core requirements:',count)
-          LOCKCHECK
+          # Frozen export reads the immutable lock; it must not re-resolve optional packages.
+          # Use exact pinned Python, offline. Verify source lock before and after.
+          timeout 35s "$UV" export --offline --frozen --no-default-groups --no-dev --no-emit-project --python "$PY" --format requirements-txt --output-file "$LAB/core-requirements.txt"
+          [ "$(git hash-object uv.lock)" = 910bb7d5eeecffa8f943baf5e020b064d71dc6be ]
+          [ "$(git hash-object pyproject.toml)" = d3747c59297305433d5522f43010dcd4a05bef6a ]
+          # Verify the selected real Linux/Python environment, independently traverse exact lock core,
+          # compare all hashes, reject any active URL/VCS or extra, emit only active PyPI requirements.
+          "$PY" -I -B "$LAB/verify_core.py" --lock "$LAB/source/uv.lock" --export "$LAB/core-requirements.txt" --out "$LAB/core-active-linux314.txt" --packaging-wheel "$LAB/archive/packaging-26.4-py3-none-any.whl"
+          [ "$(sha256sum "$LAB/core-active-linux314.txt" | cut -d' ' -f1)" = f6f3780d941f9f963ad3cbd989861cac7004eb69a83896a40a6fbb9a27810d28 ]
           "$UV" venv --no-project --python "$PY" "$LAB/venv"
-          # Wheel-only with hash validation. No sdists/build scripts, no resolver additions, no extra indexes.
-          timeout 240s "$UV" pip install --python "$LAB/venv/bin/python" --require-hashes --no-deps --only-binary :all: --index-url https://pypi.org/simple -r "$LAB/core-requirements.txt"
+          # Wheel-only, hash-required, no resolver additions or build scripts, no extras.
+          timeout 240s "$UV" pip install --python "$LAB/venv/bin/python" --require-hashes --no-deps --only-binary :all: --index-url https://pypi.org/simple -r "$LAB/core-active-linux314.txt"
+          "$UV" pip check --python "$LAB/venv/bin/python"
           # No runtime external network even if config is wrong. Fail closed if isolation unavailable.
           # This uses the real installed Python dependencies and the actual official Hermes CLI module.
           cd "$LAB"
@@ -69,10 +64,10 @@ jobs:
             ip link set lo up
             exec "$1" "$2/mock_smoke.py" --venv-python "$1" --source "$2/source" --lab "$2" --scenario smoke
           ' bash "$LAB/venv/bin/python" "$LAB"
-          HERMES_BOOTSTRAP_4F198968
-          cat > "$LAB/download_locked.py" <<'HERMES_DOWNLOAD_4F198968'
+          HERMES_BOOTSTRAP_4F198968_V2
+          cat > "$LAB/download_locked.py" <<'HERMES_DOWNLOAD_4F198968_V2'
           #!/usr/bin/env python3
-          import hashlib,json,pathlib,tarfile,urllib.request,urllib.parse,sys
+          import hashlib,json,pathlib,tarfile,urllib.request,urllib.parse,sys,tomllib
           PINS={"python":("3.14.9+20261021","https://github.com/astral-sh/python-build-standalone/releases/download/20261021/cpython-3.14.9+20261021-x86_64-unknown-linux-gnu-install_only.tar.gz","dfa4c5a40c47f338f41658017be550c72247c391e6bfb1fa4da03ebc8451abdf",100_000_000,1_000_000_000),"uv":("0.13.5","https://github.com/astral-sh/uv/releases/download/0.13.5/uv-x86_64-unknown-linux-gnu.tar.gz","f68d291c75783122dad58ab77def0e13f3233f358731db5d6d7e8715603b928f",40_000_000,150_000_000)}
           class Redirect(urllib.request.HTTPRedirectHandler):
            def redirect_request(self,req,fp,code,msg,headers,newurl):
@@ -100,9 +95,64 @@ jobs:
               tarfile.data_filter(m,str(lab/"runtime"))
              tf.extractall(lab/"runtime",filter="data")
             print(name,version,"SHA verified; bytes",n)
+           # Marker verifier dependency is itself a locked core pure-Python wheel; no install.
+           lock=tomllib.loads((lab/"source/uv.lock").read_text());pkg=[p for p in lock["package"] if p["name"]=="packaging" and p["version"]=="26.4"]
+           assert len(pkg)==1 and pkg[0]["source"]=={"registry":"https://pypi.org/simple"}
+           wheel=pkg[0]["wheels"];assert len(wheel)==1;w=wheel[0]
+           url="https://files.pythonhosted.org/packages/ba/7b/5504f91c9c2733f693d7759e50ede5d27119d4da7e5836c46d3b5ff81d56/packaging-26.4-py3-none-any.whl";digest="81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2"
+           assert w["url"]==url and w["hash"]=="sha256:"+digest and w["size"]==140049
+           with opener.open(urllib.request.Request(url,headers={"User-Agent":"hermes-lab-pin-check","Accept-Encoding":"identity"}),timeout=30) as resp:
+            b=resp.read(140050);assert resp.status==200 and resp.geturl()==url and len(b)==140049 and hashlib.sha256(b).hexdigest()==digest
+           (lab/"archive/packaging-26.4-py3-none-any.whl").write_bytes(b);print("packaging 26.4 SHA verified; bytes",len(b))
           if __name__=="__main__":main()
-          HERMES_DOWNLOAD_4F198968
-          cat > "$LAB/mock_smoke.py" <<'HERMES_MOCK_4F198968'
+          HERMES_DOWNLOAD_4F198968_V2
+          cat > "$LAB/verify_core.py" <<'HERMES_VERIFY_4F198968_V2'
+          import argparse,collections,hashlib,pathlib,re,sys,tomllib,json
+          p=argparse.ArgumentParser();p.add_argument('--lock',required=True);p.add_argument('--export',required=True);p.add_argument('--out',required=True);p.add_argument('--packaging-wheel');p.add_argument('--simulate',action='store_true');a=p.parse_args()
+          if a.packaging_wheel:
+           w=pathlib.Path(a.packaging_wheel);assert hashlib.sha256(w.read_bytes()).hexdigest()=='81383611a09c1bc0b08b76e0fd5829d7c6824c65b27a6aee339da133f4233ea2';sys.path.insert(0,str(w))
+          import packaging
+          from packaging.markers import Marker,default_environment
+          from packaging.requirements import Requirement
+          from packaging.utils import canonicalize_name
+          assert packaging.__version__=='26.4'
+          env=default_environment();env['extra']=''
+          if a.simulate:env.update(implementation_name='cpython',implementation_version='3.14.9',python_full_version='3.14.9',python_version='3.14',platform_python_implementation='CPython',sys_platform='linux',platform_system='Linux',platform_machine='x86_64',os_name='posix',platform_release='6.11.0',platform_version='Linux synthetic fixture')
+          assert env['implementation_name']=='cpython' and env['python_full_version']=='3.14.9' and env['sys_platform']=='linux' and env['platform_machine']=='x86_64' and 'android' not in env['platform_release'].lower()
+          def active(marker=None,extra=''):return marker is None or Marker(marker).evaluate({**env,'extra':extra})
+          b=pathlib.Path(a.lock).read_bytes();assert hashlib.sha1(b'blob '+str(len(b)).encode()+b'\0'+b).hexdigest()=='910bb7d5eeecffa8f943baf5e020b064d71dc6be';lock=tomllib.loads(b.decode());byname=collections.defaultdict(list)
+          for pkg in lock['package']:byname[canonicalize_name(pkg['name'])].append(pkg)
+          root=byname['hermes-agent'][0];assert len(byname['hermes-agent'])==1 and root['source']=={'editable':'.'} and root['version']=='1.0.6'
+          def pick(dep):
+           options=[x for x in byname[canonicalize_name(dep['name'])] if ('version' not in dep or dep['version']==x['version']) and ('source' not in dep or dep['source']==x['source']) and (not x.get('resolution-markers') or any(active(m) for m in x['resolution-markers']))]
+           assert len(options)==1,(dep,[(x['version'],x['source']) for x in options]);return options[0]
+          queue=collections.deque((d,'') for d in root['dependencies']);selected={};expanded=set()
+          while queue:
+           dep,ex=queue.popleft()
+           if not active(dep.get('marker'),ex):continue
+           pkg=pick(dep);name=canonicalize_name(pkg['name']);assert pkg['source']=={'registry':'https://pypi.org/simple'},(name,pkg['source']);assert name not in selected or selected[name]['version']==pkg['version'];selected[name]=pkg
+           if (name,'') not in expanded:expanded.add((name,''));queue.extend((d,'') for d in pkg.get('dependencies',[]))
+           opts=pkg.get('optional-dependencies',{})
+           for extra in dep.get('extra',[]):
+            if (name,extra) in expanded:continue
+            expanded.add((name,extra));assert extra in opts,(name,extra);queue.extend((d,extra) for d in opts[extra])
+          raw=pathlib.Path(a.export).read_text();items={};inactive=[];hash_pattern=r'--hash=sha256:([a-f0-9]{64})'
+          for line in raw.replace('\\\n',' ').splitlines():
+           line=line.strip()
+           if not line or line.startswith('#'):continue
+           req_str=re.split(r'\s+--hash=',line,maxsplit=1)[0].strip();req=Requirement(req_str);name=canonicalize_name(req.name)
+           if req.marker and not req.marker.evaluate(env):inactive.append((name,'direct' if req.url else 'registry'));continue
+           assert req.url is None and re.match(r'^==[^,*]+$',str(req.specifier)),req_str
+           assert name not in items,name;version=str(req.specifier)[2:];h=set(re.findall(hash_pattern,line));assert h and len(h)==line.count('--hash='),(name,'hash list invalid')
+           assert name in selected,(name,'not in official core closure');pkg=selected[name];assert version==pkg['version'],(name,version,pkg['version'])
+           locked={x['hash'].split(':',1)[1] for x in pkg.get('wheels',[])+([pkg['sdist']] if 'sdist' in pkg else [])};assert h==locked,(name,'hash mismatch',len(h),len(locked));assert pkg.get('wheels'),(name,'no wheels')
+           items[name]=(version,h)
+          assert set(items)==set(selected),{'missing':sorted(set(selected)-set(items)),'extra':sorted(set(items)-set(selected))}
+          assert not {'hermes-agent','kittentts','misaki','soundfile'}.intersection(items);assert inactive.count(('psutil','direct'))==1 and items['psutil'][0]=='7.2.2'
+          out=''.join(f'{name}=={ver} '+' '.join('--hash=sha256:'+x for x in sorted(h))+'\n' for name,(ver,h) in sorted(items.items()));pathlib.Path(a.out).write_text(out)
+          print(json.dumps({'simulated_target':a.simulate,'target':'CPython3.14.9 linux x86_64','packages':len(items),'hashes':sum(len(h) for _,h in items.values()),'inactive':inactive,'optional_dependencies_reached':sorted((n,e) for n,e in expanded if e),'exact_graph_match':True,'sha256_filtered':hashlib.sha256(out.encode()).hexdigest()},sort_keys=True))
+          HERMES_VERIFY_4F198968_V2
+          cat > "$LAB/mock_smoke.py" <<'HERMES_MOCK_4F198968_V2'
           #!/usr/bin/env python3
           """Offline Hermes CLI canary; accepts only synthetic fixture traffic."""
           import argparse, http.server, json, os, pathlib, signal, socket, subprocess, threading, time
@@ -173,5 +223,5 @@ jobs:
               if not ok and not violations:print("bounded CLI diagnostic:", (err+"\n"+out)[-3500:].replace(TOKEN,"[fake key]"))
               raise SystemExit(0 if ok else 1)
           if __name__=="__main__":main()
-          HERMES_MOCK_4F198968
+          HERMES_MOCK_4F198968_V2
           env -i PATH=/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME="$LAB" LANG=C.UTF-8 bash "$LAB/bootstrap.sh" "$LAB"
